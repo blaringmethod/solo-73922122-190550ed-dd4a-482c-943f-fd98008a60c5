@@ -20,8 +20,26 @@
 | 重排无解也照收报工 | 报工永远 200；重排无解时订单转 `stopped`，回执里带停工提示 |
 | 报工重送沿用原回执 | 同一 `claim_id` 重复报工返回已存回执，`reused=true`，不重排、不重复扣 |
 | 旧清单不能再领 | 重排后当前清单版本递增，领工只按当前版本；旧领取记录只能重送回执 |
+| 换针登记唯一针号与可走针数 | `POST /needles`，针号全局只能登记一次，重复登记返回 409 `needle_exists`；新登记的就是“当前针” |
+| 查各针余额 | `GET /needles`、`GET /needles/{needle_no}`：可走针数、在领占用、已走、已退回、余额 |
+| 领段按首尾都算的针数占当前针额度 | 领出的整段闭区间长度（含首尾锁线针）在领段事务里占用；余额不足 409 `needle_quota`，整笔退回（穿线次数也不扣） |
+| 两单并发领段不超额 | 额度检查与领取写入在同一个 `BEGIN IMMEDIATE` 事务内串行化，跨工单也不会超领 |
+| 完工按全段扣账 | `completed=true` 按整段针数扣原针额度，未走为 0 |
+| 停机报工须填实走针数 | `completed=false` 必填 `walked_needles`（0..整段针数）；填错 422 `walked_needles_invalid`，整笔退回（不关单、不重排、不动额度） |
+| 重排无解也退未走的针 | 停机报工按实走扣账、其余退回领段时的那根针，重排是否无解都不影响退款 |
+| 中途换针/重启后迟报仍按原针结账 | 领取记录里固化 `needle_no`；报工只认原针，与当前针无关，重启后从 SQLite 读回 |
+| 换针期间其他工单可领 | 换针是全局登记，不受任何工单状态影响；其他工单按当时可用余额领段 |
+| 启用前已领出的段照旧报工 | 没有挂针的旧领取记录不扣不退款，停机报工可不填 `walked_needles` |
 
 “重扎完好针总次数”按所有走针区间内非脱线针位计数；前后两针共用同一个锁线端点时该针计两次。
+
+## 启用换针额度后的领工/报工口径
+
+- 领段时按 `end - start + 1`（首尾都算）的整段针数占用**当前针**；没有登记过任何针时沿用旧行为，领段不挂针。
+- 报工只认领取记录上固化的 `needle_no`，即使中途已换针或服务重启。
+- `completed=true`：按整段针数扣账；`walked_needles` 可省略，若填必须等于整段。
+- `completed=false`：必须填实走针数 `walked_needles`，0 到整段针数都合法；扣实走针数，差额退回原针；重排照旧按剩余穿线次数进行。
+- 完工/停机报工以外的业务规则（穿线次数、脱线扣除、重排、幂等回执）与之前一致。
 
 ## 启动
 
@@ -38,7 +56,7 @@ docker compose up --build
 1. `POST /orders`，body 用下面的示例（2 次穿线、单次上限 8：两处脱线各需一段，重排后只剩 1 次必然无解）。
 2. `POST /orders/{id}/claim`，空 body 或 `{}`：拿到首段与 `claim_id`，`remaining_threadings` 减 1。
 3. 再 `POST /orders/{id}/claim`：返回 409 `claim_open`，证明未报工不能再领。
-4. `POST /orders/{id}/report`，body `{"claim_id": 1, "completed": false}`：停机未收尾，报工照收，脱线保留，重排出无解清单，订单转 `stopped`。
+4. `POST /orders/{id}/report`，body `{"claim_id": 1, "completed": false, "walked_needles": 3}`：停机未收尾，报工照收，脱线保留，重排出无解清单，订单转 `stopped`。
 5. 重复第 4 步：同 `claim_id` 返回原回执，`reused=true`，不再重排。
 6. `GET /orders/{id}`：`plan.version=2`、`plan.feasible=false`、`stop_notice` 有停工提示。
 
@@ -47,6 +65,27 @@ docker compose up --build
 ```bash
 python3 scripts/demo_stop_replan.py --base-url http://127.0.0.1:8000
 ```
+
+> 未登记过针时单一旧工单流程照旧；`walked_needles` 可省略。README 默认演示启用了针额度，所以这里带上实走针数。
+
+## 在 /docs 试一次「换针后为旧针结账」
+
+1. `POST /needles`，body `{"needle_no": "N1", "walkable_needles": 10}`：登记旧针，返回余额 10。
+2. `POST /orders` 创建工单（可直接用上面的示例，把 `remaining_threadings` 改成 4、`max_needles_per_pass` 改成 100），首段为 `[4,9]`，整段 6 针。
+3. `POST /orders/{id}/claim`：返回 `needle_no=N1`、`reserved_needles=6`、`needle_balance_after=4`（领段按首尾都算的 6 针占用旧针）。
+4. 领段未报工时 `POST /needles` 登记新针 `{"needle_no": "N2", "walkable_needles": 50}`：换针成功，N2 成为当前针，N1 余额不变。
+5. `POST /orders/{id}/report`，body `{"claim_id": 1, "completed": false, "walked_needles": 2}`：迟报按原针 N1 结账，扣 2 针、退回 4 针，N1 余额 8，同时照旧重排。
+6. `GET /needles/N1` 查旧针余额；再 `POST /orders/{id}/claim`：新领段挂在新针 N2 上。
+7. 再次 `POST /needles` 登记 `N1`：返回 409 `needle_exists`，证明针号只能登记一次。
+8. 重送第 5 步：返回原回执 `reused=true`，不重复扣针。
+
+命令行演示：
+
+```bash
+python3 scripts/demo_needle_swap.py --base-url http://127.0.0.1:8000 --stamp DEMO
+```
+
+同一针号只能登记一次，重复演示请换一个 `--stamp`。
 
 示例工单：
 
@@ -73,14 +112,17 @@ python3 scripts/demo_stop_replan.py --base-url http://127.0.0.1:8000
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | GET | `/health` | 健康检查 |
+| POST | `/needles` | 登记新针（唯一针号 + 可走针数），成为当前针 |
+| GET | `/needles` | 列出所有针的额度余额 |
+| GET | `/needles/{needle_no}` | 查单根针的余额 |
 | POST | `/orders` | 创建工单并出首份清单 |
 | GET | `/orders` | 列出工单 |
 | GET | `/orders/{id}` | 当前清单、进度、未报工领取记录 |
 | GET | `/orders/{id}/events` | 操作流水（创建/领工/报工/重排/停工） |
-| POST | `/orders/{id}/claim` | 领当前清单首段，扣一次穿线 |
-| POST | `/orders/{id}/report` | 报工；`completed=false` 触发停机重排 |
+| POST | `/orders/{id}/claim` | 领当前清单首段，扣一次穿线并占用当前针额度 |
+| POST | `/orders/{id}/report` | 报工；`completed=false` 触发停机重排，须填 `walked_needles` |
 
-错误统一为 `{"error": "<code>", "detail": "<中文说明>"}`，常见 code：`invalid_order`、`order_not_found`、`stopped`、`finished`、`claim_open`、`no_threading`、`no_plan`、`no_pending`、`claim_not_found`。
+错误统一为 `{"error": "<code>", "detail": "<中文说明>"}`，常见 code：`invalid_order`、`order_not_found`、`needle_exists`、`needle_not_found`、`needle_quota`、`walked_needles_invalid`、`stopped`、`finished`、`claim_open`、`no_threading`、`no_plan`、`no_pending`、`claim_not_found`。
 
 ## 本地测试
 
@@ -91,6 +133,7 @@ python3 -m pytest -q
 
 - `tests/test_model.py`：算法单测 + 随机用例与穷举交叉验证（密/疏两种锁线模式）。
 - `tests/test_api.py`：通过 TestClient 覆盖建单、领工、报工、停机重排、报工重送、旧清单不可再领等状态机。
+- `tests/test_needles.py`：针号唯一登记、领段占额、余额不足整笔退回、两单并发不超额、完工/停机扣账退款、重排无解退款、换针/重启后迟报仍按原针结账、旧领取记录照旧报工。
 
 ## 求解说明（为什么结果最少）
 
@@ -104,3 +147,4 @@ python3 -m pytest -q
 - 只支持单进程（Compose 默认单 uvicorn worker）；多副本需换成外部数据库/分布式锁。
 - 未做鉴权与操作人记录，按内部工位使用。
 - 重排若把一个原区间拆成多段，`repaired_intervals` 只把完全消失的原区间算作已补，拆出的剩余部分计入 `pending_intervals`。
+- 针额度是“登记表里唯一的那根当前针”共用的全局额度，不按工位/机器分账。

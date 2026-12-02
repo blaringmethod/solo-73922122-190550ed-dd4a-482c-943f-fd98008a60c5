@@ -74,7 +74,8 @@ def main() -> int:
     print(f"未报工再领: HTTP {status}, {blocked.get('detail')}")
 
     status, receipt = call(base, "POST", f"/orders/{order_id}/report",
-                           {"claim_id": claim["claim_id"], "completed": False})
+                           {"claim_id": claim["claim_id"], "completed": False,
+                            "walked_needles": 3})
     print(f"停机未收尾报工: HTTP {status}, 订单状态={receipt['order_status']}, "
           f"停机={receipt['machine_stopped']}, 脱线保留={receipt['breaks_kept']}")
     print(f"重排结果: {receipt['replanned']}")
@@ -86,7 +87,8 @@ def main() -> int:
           f"待补区间={view['progress']['pending_intervals']}")
 
     status, replay = call(base, "POST", f"/orders/{order_id}/report",
-                          {"claim_id": claim["claim_id"], "completed": False})
+                          {"claim_id": claim["claim_id"], "completed": False,
+                           "walked_needles": 3})
     print(f"报工重送: HTTP {status}, 沿用原回执={replay['reused']}, "
           f"清单未再重排(版本={replay['plan_version']})")
 

@@ -73,7 +73,20 @@ CREATE TABLE IF NOT EXISTS claims (
     report_request_id TEXT,
     report_completed INTEGER,
     receipt TEXT,
+    needle_no TEXT,
+    reserved_needles INTEGER,
+    walked_needles INTEGER,
+    charged_needles INTEGER,
+    needle_refunded INTEGER,
+    needle_balance_after INTEGER,
     UNIQUE (order_id, request_id)
+);
+
+CREATE TABLE IF NOT EXISTS needles (
+    needle_no TEXT PRIMARY KEY,
+    walkable_needles INTEGER NOT NULL CHECK (walkable_needles >= 0),
+    is_current INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS events (
@@ -88,9 +101,32 @@ CREATE INDEX IF NOT EXISTS idx_claims_order ON claims(order_id);
 CREATE INDEX IF NOT EXISTS idx_events_order ON events(order_id);
 """
 
+# Columns introduced with the needle-quota feature.  Existing databases created
+# before the feature need them added in place; ``CREATE TABLE IF NOT EXISTS``
+# does not touch an already existing table.
+_CLAIM_COLUMNS = {
+    "needle_no": "TEXT",
+    "reserved_needles": "INTEGER",
+    "walked_needles": "INTEGER",
+    "charged_needles": "INTEGER",
+    "needle_refunded": "INTEGER",
+    "needle_balance_after": "INTEGER",
+}
+
 
 _lock = threading.RLock()
 _conn: sqlite3.Connection | None = None
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    """Bring an existing database up to the current schema in place."""
+
+    existing = {
+        row["name"] for row in conn.execute("PRAGMA table_info(claims)").fetchall()
+    }
+    for name, decl in _CLAIM_COLUMNS.items():
+        if name not in existing:
+            conn.execute(f"ALTER TABLE claims ADD COLUMN {name} {decl}")
 
 
 def init_db(path: str | None = None) -> None:
@@ -110,6 +146,7 @@ def init_db(path: str | None = None) -> None:
         _conn.execute("PRAGMA journal_mode=WAL")
         _conn.execute("PRAGMA foreign_keys=ON")
         _conn.executescript(_SCHEMA)
+        _migrate(_conn)
         _conn.commit()
 
 

@@ -68,9 +68,44 @@ class ClaimIn(BaseModel):
 
 
 class ReportIn(BaseModel):
+    """一次报工。
+
+    机器针号在领取时已经登记到领取记录上，报工按原针结账：即使中途换针或服务
+    重启，迟报也只扣原针额度。
+    """
+
     claim_id: int = Field(..., ge=1, description="要报工的领取记录号")
     completed: bool = Field(..., description="是否已走完整个工段并锁好尾线")
+    walked_needles: int | None = Field(
+        default=None,
+        ge=0,
+        description=(
+            "实走针数（含首尾锁线针）。停机报工（completed=false）必须填写，"
+            "可填 0 到整段针数；未走的针数退回领段时的那根针。完工"
+            "（completed=true）按全段扣账，可省略；填了就必须等于整段针数。"
+        ),
+    )
     request_id: str | None = Field(default=None, max_length=128, description="可选报工幂等键")
+
+
+class NeedleIn(BaseModel):
+    needle_no: str = Field(
+        ..., min_length=1, max_length=64, description="新针的唯一针号；全局只能登记一次"
+    )
+    walkable_needles: int = Field(
+        ..., ge=0, description="这根新针可走针数（可补绣的针数额度）"
+    )
+
+
+class NeedleOut(BaseModel):
+    needle_no: str
+    walkable_needles: int
+    reserved_needles: int
+    used_needles: int
+    refunded_needles: int
+    balance: int
+    is_current: bool
+    created_at: str
 
 
 class PassOut(BaseModel):
@@ -119,6 +154,8 @@ class OpenClaimOut(BaseModel):
     pass_: dict = Field(..., alias="pass")
     threading_consumed: int
     remaining_after: int
+    needle_no: str | None = None
+    reserved_needles: int | None = None
     created_at: str
     reported_at: str | None = None
     report_completed: bool | None = None
@@ -149,6 +186,30 @@ class ClaimOut(BaseModel):
     pass_: dict = Field(..., alias="pass")
     threading_consumed: int
     remaining_threadings: int
+    needle_no: str | None = None
+    reserved_needles: int | None = None
+    needle_balance_after: int | None = None
     reused: bool = False
 
     model_config = {"populate_by_name": True}
+
+
+class ReportOut(BaseModel):
+    claim_id: int
+    completed: bool
+    plan_version: int
+    pass_seq: int
+    needle_no: str | None = None
+    needle_reserved: int | None = None
+    walked_needles: int | None = None
+    charged_needles: int | None = None
+    needle_refunded: int | None = None
+    needle_balance_after: int | None = None
+    struck_off_intervals: list[list[int]] = []
+    breaks_kept: bool
+    remaining_threadings: int
+    order_status: str
+    machine_stopped: bool
+    stop_notice: str | None = None
+    replanned: dict | None = None
+    reused: bool = False

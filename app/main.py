@@ -12,7 +12,10 @@ from . import db, service
 from .schemas import (
     ClaimIn,
     ClaimOut,
+    NeedleIn,
+    NeedleOut,
     ReportIn,
+    ReportOut,
     WorkOrderIn,
     WorkOrderOut,
 )
@@ -26,11 +29,12 @@ async def lifespan(_: FastAPI):
 
 app = FastAPI(
     title="补绣工单服务",
-    version="1.0.0",
+    version="1.1.0",
     description=(
         "绣机断线后按「少扎完好针」生成补绣清单，SQLite 记录进度。\n\n"
-        "流程：创建工单 → 只领当前清单首段（领出扣一次穿线）→ 报工；"
-        "未收尾的报工会停机并按剩余穿线次数重排。"
+        "流程：登记新针 → 创建工单 → 只领当前清单首段（领出扣一次穿线并按首尾都算"
+        "的整段针数占用当前针额度）→ 报工（按实走针数扣原针额度，未走的退回）。"
+        "未收尾的报工会停机并按剩余穿线次数重排；重排无解也照收报工并退款。"
     ),
     lifespan=lifespan,
 )
@@ -51,6 +55,30 @@ def health() -> dict:
     return {"status": "ok"}
 
 
+@app.post("/needles", response_model=NeedleOut, status_code=201, tags=["针与额度"])
+def register_needle(payload: NeedleIn):
+    """登记一根新针：唯一针号 + 可走针数。针号全局只能登记一次，新针即当前针。"""
+    try:
+        return service.register_needle(payload)
+    except service.ServiceError as exc:
+        return _error(exc)
+
+
+@app.get("/needles", response_model=list[NeedleOut], tags=["针与额度"])
+def list_needles():
+    """列出所有针的额度余额：可走针数、在领占用、已走针数、已退回针数。"""
+    return service.list_needles()
+
+
+@app.get("/needles/{needle_no}", response_model=NeedleOut, tags=["针与额度"])
+def get_needle(needle_no: str):
+    """查单根针的余额。"""
+    try:
+        return service.get_needle(needle_no)
+    except service.ServiceError as exc:
+        return _error(exc)
+
+
 @app.post("/orders", response_model=WorkOrderOut, status_code=201, tags=["工单"])
 def create_order(payload: WorkOrderIn):
     """创建补绣工单并立即生成首份清单（无解时直接提示停工）。"""
@@ -68,7 +96,7 @@ def list_orders() -> list[dict]:
 
 @app.get("/orders/{order_id}", response_model=WorkOrderOut, tags=["工单"])
 def get_order(order_id: str):
-    """查看工单当前清单、进度和未报工的领取记录。"""
+    """查看工单当前清单、进度、未报工的领取记录和当前针。"""
     try:
         return service.get_order(order_id)
     except service.ServiceError as exc:
@@ -93,11 +121,12 @@ def claim(order_id: str, payload: ClaimIn | None = None):
         return _error(exc)
 
 
-@app.post("/orders/{order_id}/report", tags=["领工与报工"])
+@app.post("/orders/{order_id}/report", response_model=ReportOut, tags=["领工与报工"])
 def report(order_id: str, payload: ReportIn):
-    """报工。completed=true 才划去本段脱线；false 表示停机未收尾，照常收报工并重排。"""
+    """报工。completed=true 按全段扣账；false 表示停机未收尾，须填实走针数，
+    照常收报工、按实走扣原针额度并重排。"""
     try:
         return service.report_pass(order_id, payload.claim_id, payload.completed,
-                                   payload.request_id)
+                                   payload.walked_needles, payload.request_id)
     except service.ServiceError as exc:
         return _error(exc)
